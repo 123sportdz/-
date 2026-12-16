@@ -27,13 +27,19 @@ def _project_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+DEFAULT_MAX_BYTES = 2048 * 1024 * 1024
+
+
 def max_bytes():
     """سقف حجم الكاش (افتراضي 2GB) — REEL_CACHE_MAX_MB للتجاوز.
-    بلا سقف كانت الأتمتة تعبّي القرص بكشوفات تتراكم للأبد."""
+    بلا سقف كانت الأتمتة تعبّي القرص بكشوفات تتراكم للأبد.
+    قيمة صفرية/سالبة/غير منتهية خطأ إعداد لا أمر مسح: كانت تجعل الإخلاء
+    يمسح الكاش كله؛ نرجع للافتراضي (التعطيل الحقيقي REEL_CACHE=0)."""
     try:
-        return int(float(os.environ.get("REEL_CACHE_MAX_MB", "2048")) * 1024 * 1024)
+        value = int(float(os.environ.get("REEL_CACHE_MAX_MB", "2048")) * 1024 * 1024)
     except Exception:
-        return 2048 * 1024 * 1024
+        return DEFAULT_MAX_BYTES
+    return value if value > 0 else DEFAULT_MAX_BYTES
 
 
 def evict(cap=None, force=False):
@@ -41,6 +47,8 @@ def evict(cap=None, force=False):
     يُستدعى تلقائياً بعد كل حفظ (بخنق 30s حتى لا نمشي على الملفات كثيراً).
     يرجّع (عدد الملفات المحذوفة, البايتات المحرّرة)."""
     cap = int(cap if cap is not None else max_bytes())
+    if cap < 0:
+        return 0, 0          # سقف سالب خطأ إعداد؛ لا يمسح الكاش كله
     now = time.time()
     if not force and now - _EVICT_STATE["last"] < 30.0:
         return 0, 0

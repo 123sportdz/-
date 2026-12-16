@@ -24,11 +24,83 @@ import hashlib
 import json
 import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
+
+try:
+    import fcntl  # POSIX
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt  # Windows
+except ImportError:  # POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 _LOCK = threading.RLock()  # RLock: record_strike يمسكه عبر الفحص+الإضافة وappend يعيد أخذه
+_LOCK_STATE = threading.local()  # عمق إعادة الدخول لقفل الملف، لكل مسار
+
+
+@contextmanager
+def _ledger_lock(target: Path, timeout: float = 10.0) -> Iterator[None]:
+    """قفل ملف عبر العمليات حول قراءة-تعديل-كتابة السجل.
+
+    اللوحة والطيّار الآلي عمليتان منفصلتان على نفس `compliance_log.jsonl`،
+    وقفل الخيوط وحده لا يمنع سباقهما: كلتاهما تقرأ «لا تكرار» فتُسجَّل
+    الضغطة الواحدة إنذارين أو ثلاثة. قفل نظام التشغيل الاستشاري
+    (`fcntl.flock` / `msvcrt.locking` على ملف جانبي `.lock`) يُحرَّر تلقائياً
+    عند موت العملية، فلا قفل عالق يحتاج كسراً يدوياً كما في O_EXCL.
+    إعادة الدخول من نفس الخيط (record_strike ← append) تُحسب بعدّاد محلي:
+    إعادة flock من نفس العملية على مقبض جديد كانت ستعلّق ذاتياً.
+    """
+    with _LOCK:
+        depths = getattr(_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = _LOCK_STATE.depths = {}
+        key = str(target.resolve()) if target.parent.exists() else str(target.absolute())
+        if depths.get(key):
+            depths[key] += 1
+            try:
+                yield
+            finally:
+                depths[key] -= 1
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(str(target) + ".lock", "a+b")
+        try:
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"\0")  # msvcrt يقفل نطاق بايتات؛ بايت واحد يكفي
+                handle.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    elif msvcrt is not None:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"تعذّر أخذ قفل سجل الامتثال: {target}") from None
+                    time.sleep(0.02)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths[key] = 0
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        finally:
+            handle.close()
 
 STRIKE_WINDOW_DAYS = 90          # إنذار حقوق النشر ينتهي بعد 90 يوماً على YouTube
 STRIKE_DEDUPE_HOURS = 24         # ضغطة مكررة/إعادة محاولة لا تُحسب إنذاراً ثانياً
@@ -454,11 +526,10 @@ def append(kind: str, *, job_id: str = "", video_id: str = "", privacy: str = ""
         entry["detail"] = json.loads(json.dumps(detail, ensure_ascii=False, default=str))
     target = Path(path) if path else default_path()
     try:
-        with _LOCK:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        with _ledger_lock(target):
             with open(target, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
+    except OSError:  # يشمل TimeoutError: السجل لا يوقف النشر بنفسه
         return None
     return entry
 
@@ -606,9 +677,12 @@ def record_strike(job_id: str, video_id: str, reason: str = "", note: str = "",
     """
     now = _now()
     reason_text = reason or "إنذار حقوق نشر"
-    # الفحص والإضافة تحت قفل واحد: بدونه ضغطات متزامنة تقرأ كلها «لا تكرار»
-    # فتصنع من الإنذار الواحد ثلاثة (terminated بدل منع 7 أيام).
-    with _LOCK:
+    # الفحص والإضافة تحت قفل واحد عبر العمليات: بدونه ضغطات متزامنة (لوحة +
+    # طيّار آلي) تقرأ كلها «لا تكرار» فتصنع من الإنذار الواحد ثلاثة
+    # (terminated بدل منع 7 أيام). تعذّر القفل يرفع TimeoutError ظاهراً —
+    # إنذار لم يُسجَّل يجب ألا يبدو مسجَّلاً.
+    target = Path(path) if path else default_path()
+    with _ledger_lock(target):
         existing = read(path=path, limit=None)
         if not _duplicate_strike(existing, job_id, video_id, reason_text, now):
             append("strike", job_id=job_id, video_id=video_id, reason=reason_text,

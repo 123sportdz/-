@@ -36,6 +36,9 @@ MAX_UPLOAD_BYTES = _env_int("REEL_MAX_UPLOAD_BYTES", 4 * 1024**3)
 MAX_JSON_BYTES = _env_int("REEL_MAX_JSON_BYTES", 1024**2)
 # حصة قرص incoming/: تمنع امتلاء القرص برفعات/تنزيلات متكررة (لا حذف تلقائي).
 INCOMING_MAX_BYTES = _env_int("REEL_INCOMING_MAX_BYTES", 16 * 1024**3)
+# مهلة إجمالية لتنزيل فيديو واحد: مهلة المقبس (300ث) لكل قراءة وحدها تترك
+# تقطيراً بطيئاً يحتجز الخيط حتى سقف الحجم (4GiB).
+DOWNLOAD_TIMEOUT_SECONDS = _env_int("REEL_DOWNLOAD_TIMEOUT_SECONDS", 1800)
 _MULTIPART_OVERHEAD = 1024**2
 
 
@@ -1247,6 +1250,13 @@ def api_automation_set(payload: dict):
         folder = str(payload.get("folder") or "watch").strip()
         if not folder:
             raise HTTPException(400, "مسار مجلد المراقبة فارغ")
+        # جذر القرص/المشروع كمجلد مراقبة يفتح كل ملف كمدخل مهمة — ارفضه هنا
+        # لا عند إنشاء المهمة فقط (وإلا فشلت كل دورة أتمتة بـ403 صامتاً).
+        _fp = Path(folder).expanduser()
+        if not _fp.is_absolute():
+            _fp = ROOT / _fp
+        if not _usable_allow_dir(_fp.resolve()):
+            raise HTTPException(400, "مجلد المراقبة لا يمكن أن يكون جذر القرص أو جذر المشروع — اختر مجلد وسائط محدداً")
         CFG["automation_folder"] = folder
     if "rights_manifest" in payload:
         manifest = str(payload.get("rights_manifest") or "rights_manifest.json").strip()
@@ -1343,30 +1353,87 @@ async def api_upload(file: UploadFile = File(...)):
         raise HTTPException(400, "الملف المرفوع ليس فيديو صالحاً أو تالف")
     return {"path": str(dest), "name": name}
 
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts",
+                   ".m2ts", ".mpg", ".mpeg", ".flv", ".wmv", ".3gp"}
+_SENSITIVE_SEGMENTS = {"secret", "secrets", "token", "tokens", "credential",
+                       "credentials", "password", "passwd"}
+
+
+def _is_sensitive_name(name: str) -> bool:
+    """أسماء لا تصلح مدخل مهمة أبداً ولو داخل مجلد مسموح: إعدادات/اعتماد/مصدر.
+    فيديو اسمه token_goal.mp4 يبقى مسموحاً (الحجب لغير الوسائط)."""
+    lower = name.lower()
+    suffix = Path(lower).suffix
+    if suffix in (".py", ".pyc", ".key", ".pem", ".p12", ".pfx"):
+        return True
+    if lower == ".env" or lower.startswith(".env."):
+        return True
+    if lower.startswith(("id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    if suffix in _VIDEO_SUFFIXES:
+        return False
+    segments = set(re.split(r"[._\-\s]+", lower))
+    if segments & _SENSITIVE_SEGMENTS:
+        return True
+    return "config" in segments and suffix in (".json", ".yaml", ".yml",
+                                               ".toml", ".ini", ".cfg")
+
+
+def _usable_allow_dir(d: Path) -> bool:
+    """مجلد سماح إضافي صالح؟ جذر القرص أو جذر المشروع أو سلفه يلغي التضييق
+    (automation_folder=/ كان يفتح القرص كاملاً كمدخل مهام)."""
+    try:
+        return d.parent != d and not ROOT.resolve().is_relative_to(d)
+    except Exception:
+        return False
+
+
 def _path_allowed(p: Path) -> bool:
-    """هل المسار المحلي داخل مجلد المشروع (أو أحد REEL_ALLOW_DIRS)؟
-    يمنع استخدام اللوحة لمعالجة/كشف ملفات النظام عند فتحها على الشبكة."""
+    """هل المسار المحلي داخل مجلدات الوسائط المشروعة فقط؟
+
+    المداخل المشروعة: incoming (رفع/تنزيل)، watch ومجلد الأتمتة المضبوط،
+    outputs (إعادة معالجة ريل)، وREEL_ALLOW_DIRS الصريحة من المشغّل. كان
+    جذر المشروع كاملاً مسموحاً فتصلح config.json/التوكنات/المصدر مدخل مهمة.
+    resolve() يحسم الروابط الرمزية والتجاوز قبل الفحص."""
     try:
         rp = Path(p).resolve()
     except Exception:
         return False
-    allow = [ROOT.resolve()]
+    if _is_sensitive_name(rp.name):
+        return False
+    try:
+        if rp == CONFIG_FILE.resolve():
+            return False
+    except Exception:
+        pass
+    allow = []
+    for d in (INCOMING, WATCH, OUT):
+        try:
+            allow.append(Path(d).resolve())
+        except Exception:
+            pass
     for extra in (os.environ.get("REEL_ALLOW_DIRS") or "").split(os.pathsep):
         if extra.strip():
             try:
-                allow.append(Path(extra).expanduser().resolve())
+                d = Path(extra).expanduser().resolve()
             except Exception:
-                pass
+                continue
+            if _usable_allow_dir(d):
+                allow.append(d)
     # مجلد أتمتة المراقبة المضبوط من الإعدادات مسموح ضمناً — كان مطلقاً خارج
     # المشروع (C:\Videos\incoming مثلاً) يُرفض دائماً 403 فتفشل كل دورة أتمتة.
     try:
-        _af = Path(str(CFG.get("automation_folder") or "")).expanduser()
-        if str(CFG.get("automation_folder") or "").strip() and _af.is_absolute():
-            allow.append(_af.resolve())
+        raw = str(CFG.get("automation_folder") or "").strip()
+        if raw:
+            _af = Path(raw).expanduser()
+            if not _af.is_absolute():
+                _af = ROOT / _af
+            d = _af.resolve()
+            if _usable_allow_dir(d):
+                allow.append(d)
     except Exception:
         pass
-    s = str(rp)
-    return any(s == str(d) or s.startswith(str(d) + os.sep) for d in allow)
+    return any(rp.is_relative_to(d) for d in allow)
 
 
 async def _read_capped(file, max_bytes, err="الملف كبير جداً"):
@@ -1508,7 +1575,7 @@ def _download_to_local(src, caption_in=""):
         if not p.exists() or not p.is_file():
             raise HTTPException(400, "الملف المحلي غير موجود أو ليس ملفاً صالحاً")
         if not _path_allowed(p):
-            raise HTTPException(403, "مسار خارج مجلد المشروع — أضِف مجلدك إلى REEL_ALLOW_DIRS للسماح")
+            raise HTTPException(403, "مسار خارج مجلدات الوسائط المسموحة (incoming/watch/outputs) — أضِف مجلدك إلى REEL_ALLOW_DIRS للسماح")
         return str(p), caption
     # urlopen يقبل مخططات أخرى مثل file://؛ اللوحة لا تحتاجها، ومنعها
     # يغلق مساراً غير متوقع قبل أن يبدأ التنزيل.
@@ -1590,13 +1657,33 @@ def _download_to_local(src, caption_in=""):
     err = None
     max_bytes = MAX_UPLOAD_BYTES
     used_before = _incoming_used()
+    # مهلة إجمالية عبر كل الروابط البديلة: التقطير البطيء لا يحتجز الخيط.
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
+    part = dest.with_suffix(".part")
     for url in urls:                       # نجرّب كل الروابط (بعضها يعطي 500)
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HTTPException(504, "تجاوز التنزيل المهلة الإجمالية "
+                                    "(REEL_DOWNLOAD_TIMEOUT_SECONDS)")
             # 🛡️ اتصال مثبّت بالـIP المفحوص (لا إعادة حلّ) ورفض أي 3xx.
+            # نكتب .part ثم نستبدل ذرّياً: لا ملف جزئي يبدو مكتملاً عند الفشل.
             total = 0
-            with _pinned_open(url, timeout=300) as r, open(dest, "wb") as f:
+            with _pinned_open(url, timeout=min(300, remaining)) as r, \
+                    open(part, "wb") as f:
+                # read1 يعود بعد استقبال واحد؛ read العادي قد ينتظر امتلاء
+                # المخزن فيفلت التقطير من فحص المهلة بين القطع.
+                read_chunk = getattr(r, "read1", None) or r.read
+                sock = getattr(getattr(getattr(r, "fp", None), "raw", None),
+                               "_sock", None)
                 while True:
-                    c = r.read(1 << 16)
+                    if sock is not None:
+                        try:
+                            sock.settimeout(max(1.0, min(
+                                300.0, deadline - time.monotonic())))
+                        except Exception:
+                            sock = None
+                    c = read_chunk(1 << 16)
                     if not c:
                         break
                     total += len(c)
@@ -1605,13 +1692,23 @@ def _download_to_local(src, caption_in=""):
                     if used_before + total > INCOMING_MAX_BYTES:
                         raise RuntimeError("مجلد incoming بلغ حصته أثناء التنزيل")
                     f.write(c)
+                    if time.monotonic() > deadline:
+                        raise HTTPException(
+                            504, "تجاوز التنزيل المهلة الإجمالية "
+                                 "(REEL_DOWNLOAD_TIMEOUT_SECONDS)")
+            os.replace(part, dest)
             if dest.exists() and dest.stat().st_size > 50000:
                 break
         except HTTPException:
+            part.unlink(missing_ok=True)
+            dest.unlink(missing_ok=True)
             raise
         except Exception as e:
+            part.unlink(missing_ok=True)
+            if time.monotonic() > deadline:
+                raise HTTPException(504, "تجاوز التنزيل المهلة الإجمالية "
+                                    "(REEL_DOWNLOAD_TIMEOUT_SECONDS)")
             err = e
-            dest.unlink(missing_ok=True)
             continue
     if not dest.exists():
         raise HTTPException(400, f"تعذّر تنزيل الفيديو من تيليجرام ({str(err)[:80] if err else 'بلا رابط'})")

@@ -3,6 +3,7 @@
 يوتيوب يدعم `publishAt` مع خصوصية "خاص" → يصير الفيديو عامّاً تلقائياً في الوقت المحدد.
 نافذة الذروة للرياضة في المغرب الكبير: 19:00 و 21:30 محلياً (وأقوى يوم الخميس/الجمعة).
 """
+import math
 from datetime import datetime, timedelta, timezone
 
 PEAK_HOURS = (19.0, 21.5)        # ساعات محلية
@@ -19,17 +20,34 @@ def _local_now(now, tz_offset=TZ_OFFSET):
     return now.astimezone(tz)
 
 
+def _hour_minutes(hours):
+    """ساعات ذروة كدقائق من منتصف الليل: تقريب لأقرب دقيقة ولفّ حول اليوم.
+
+    21.999 كانت ترفع ValueError (mm=60) و24.0/السالب كذلك؛ وNaN/نص كانا
+    يرفعان أيضاً. القيم غير الصالحة تُتجاهل، والصالحة تُلفّ (24.0 ← 00:00)."""
+    out = []
+    for h in hours or ():
+        try:
+            value = float(h)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            out.append(int(round(value * 60)) % (24 * 60))
+    return out
+
+
 def next_slot(now=None, hours=PEAK_HOURS, tz_offset=TZ_OFFSET, min_lead_min=8,
               weekend_boost=True):
     """أقرب موعد نشر في نافذة الذروة (يعيد datetime بـUTC)."""
     tz = timezone(timedelta(hours=tz_offset))
     loc = _local_now(now, tz_offset)
     nxt = loc + timedelta(minutes=min_lead_min)
+    minutes = _hour_minutes(hours)
     cands = []
     for d in range(0, 8):
         day = (nxt + timedelta(days=d)).date()
-        for h in hours:
-            hh, mm = int(h), int(round((h - int(h)) * 60))
+        for total in minutes:
+            hh, mm = divmod(total, 60)
             cand = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz)   # بالتوقيت المحلي
             boost = 0
             if weekend_boost and cand.weekday() in (3, 4):     # خميس/جمعة (0=الإثنين)
@@ -46,18 +64,26 @@ def next_slot(now=None, hours=PEAK_HOURS, tz_offset=TZ_OFFSET, min_lead_min=8,
     return best.astimezone(timezone.utc)
 
 
+def _as_utc(dt):
+    """الساذج (بلا منطقة) يُقرأ UTC — كما في validate_publish_at — لا بتوقيت
+    الجهاز: astimezone على ساذج يفترض توقيت الجهاز فينزاح الموعد بصمت."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def iso_utc(dt):
     """صيغة ISO8601 التي يفهمها يوتيوب (تنتهي بـZ)."""
     if dt is None:
         return None
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _as_utc(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def describe(dt, tz_offset=TZ_OFFSET):
     """نص عربي مقروء للموعد."""
     if dt is None:
         return "—"
-    loc = dt.astimezone(timezone.utc) + timedelta(hours=tz_offset)
+    loc = _as_utc(dt) + timedelta(hours=tz_offset)
     days = ["الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
     return f"{days[loc.weekday()]} {loc.strftime('%H:%M')} (بتوقيت الجزائر)"
 
