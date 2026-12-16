@@ -237,7 +237,10 @@ def _read_drafts_locked():
     if not DRAFTS_FILE.exists():
         return []
     try:
-        raw = DRAFTS_FILE.read_bytes()
+        # سقف قبل التحميل الكامل: نقرأ MAX+1 بايت كحد أقصى بدل قراءة
+        # ملف متضخم كله في الذاكرة ثم فحص حجمه.
+        with open(DRAFTS_FILE, "rb") as stream:
+            raw = stream.read(MAX_STORE_BYTES + 1)
         if len(raw) > MAX_STORE_BYTES:
             raise DraftStoreError("مخزن المسودات تجاوز حجمه المسموح.")
         data = json.loads(raw.decode("utf-8"))

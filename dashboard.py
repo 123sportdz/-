@@ -7,9 +7,10 @@ dashboard.py — لوحة تحكم elhadath-reels (نسخة احترافية)
 
 الإعدادات: config.json أو متغيرات بيئة (BRAND_NAME, TELEGRAM_BOT_TOKEN, …)
 """
-import argparse, asyncio, json, math, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
+import argparse, asyncio, http.client, ipaddress, json, math, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
@@ -19,7 +20,44 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "outputs"; OUT.mkdir(exist_ok=True)
 INCOMING = ROOT / "incoming"; INCOMING.mkdir(exist_ok=True)
 WATCH = ROOT / "watch"; WATCH.mkdir(exist_ok=True)
-MAX_UPLOAD_BYTES = int(os.environ.get("REEL_MAX_UPLOAD_BYTES", str(4 * 1024**3)))
+def _env_int(name, default, minimum=1):
+    """عدد صحيح من البيئة مع رجوع آمن للافتراضي عند قيمة فاسدة/سالبة —
+    كانت قيمة مثل REEL_MAX_UPLOAD_BYTES=abc تُسقط الاستيراد كله."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+MAX_UPLOAD_BYTES = _env_int("REEL_MAX_UPLOAD_BYTES", 4 * 1024**3)
+# سقف جسم JSON/النص قبل المعالج: أكبر حمولة مشروعة (مسودة 24k حرف/إعدادات)
+# أصغر بكثير من 1MiB؛ كان إعداد 5MB يُقبل ويُخزَّن.
+MAX_JSON_BYTES = _env_int("REEL_MAX_JSON_BYTES", 1024**2)
+# حصة قرص incoming/: تمنع امتلاء القرص برفعات/تنزيلات متكررة (لا حذف تلقائي).
+INCOMING_MAX_BYTES = _env_int("REEL_INCOMING_MAX_BYTES", 16 * 1024**3)
+_MULTIPART_OVERHEAD = 1024**2
+
+
+def _incoming_used() -> int:
+    total = 0
+    try:
+        for entry in INCOMING.iterdir():
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return total
+
+
+def _check_incoming_quota(extra: int = 0) -> None:
+    if _incoming_used() + max(0, extra) > INCOMING_MAX_BYTES:
+        raise HTTPException(
+            507, "مجلد incoming ممتلئ (بلغ حصته) — نظّفه من اللوحة أو ارفع "
+                 "REEL_INCOMING_MAX_BYTES")
 JOBS_FILE = OUT / "jobs.json"
 CONFIG_FILE = Path(os.environ.get("REEL_CONFIG") or (ROOT / "config.json"))   # 🧩 ملف إعدادات بديل (dev/prod) عبر REEL_CONFIG
 _CFG_LOCK = threading.Lock()          # 🔒 يمنع سباق كتابة config.json بين اللوحة وtguser
@@ -764,6 +802,94 @@ async def _lifespan(_app):
 
 app = FastAPI(title="elhadath-reels", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class _BodyLimitMiddleware:
+    """حدّ حجم جسم الطلب قبل المعالج (ASGI خام).
+
+    JSON/نص: يُجمَّع حتى MAX_JSON_BYTES فقط ثم 413 — يغطي chunked بلا
+    Content-Length. multipart: المعلَن فوق السقف يُرفض فوراً، والمتدفق
+    يُعدّ أثناء القراءة ويُجهض عند التجاوز بدل ملء القرص المؤقت بلا حدّ.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") in {"GET", "HEAD", "OPTIONS"}:
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        multipart = headers.get("content-type", "").lower().startswith("multipart/form-data")
+        limit = (MAX_UPLOAD_BYTES + _MULTIPART_OVERHEAD) if multipart else MAX_JSON_BYTES
+        declared = headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
+            await self._reject(send)
+            return
+        if multipart:
+            seen = 0
+            started = False
+
+            async def counting_receive():
+                nonlocal seen
+                message = await receive()
+                if message.get("type") == "http.request":
+                    seen += len(message.get("body", b""))
+                    if seen > limit:
+                        raise _BodyTooLarge
+                return message
+
+            async def tracking_send(message):
+                nonlocal started
+                if message.get("type") == "http.response.start":
+                    started = True
+                await send(message)
+
+            try:
+                await self.app(scope, counting_receive, tracking_send)
+            except _BodyTooLarge:
+                if started:
+                    raise
+                await self._reject(send)
+            return
+        messages = []
+        seen = 0
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                messages.append(message)
+                break
+            seen += len(message.get("body", b""))
+            if seen > limit:
+                await self._reject(send)
+                return
+            messages.append(message)
+            if not message.get("more_body"):
+                break
+        queue = list(messages)
+
+        async def replay_receive():
+            if queue:
+                return queue.pop(0)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await self.app(scope, replay_receive, send)
+
+    @staticmethod
+    async def _reject(send):
+        body = "حجم الطلب أكبر من الحد المسموح".encode("utf-8")
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_BodyLimitMiddleware)
+
 # ------------------------------------------------------------------ 🔒 حماية الشبكة
 # كل طلب، حتى من loopback أو خلف وكيل عكسي، يحتاج رمزاً صالحاً.
 # تشغيل ASGI بلا REEL_DASH_TOKEN يُغلق اللوحة بدلاً من فتحها افتراضياً.
@@ -790,12 +916,14 @@ async def _auth_guard(request: Request, call_next):
         )
     query_token = request.query_params.get("token") or ""
     tok = query_token
+    via_cookie = False
     if not tok:
         auth = request.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
     if not tok:
         tok = request.cookies.get("reel_token", "")
+        via_cookie = bool(tok)
     if not hmac.compare_digest(str(tok).encode("utf-8"), _DASH_TOKEN.encode("utf-8")):
         return Response(
             "🔒 غير مصرّح — استخدم رابط الدخول أو ترويسة Authorization: Bearer.",
@@ -819,6 +947,17 @@ async def _auth_guard(request: Request, call_next):
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Cache-Control", "no-store")
         return response
+    # 🛡️ CSRF: الكوكي ambient — سياق same-site آخر (منفذ localhost مختلف)
+    # يستطيع POST به رغم Lax. المتصفحات ترسل Origin في طلبات التغيير:
+    # إن حضر Origin/Referer وجب أن يطابق Host. غيابهما معاً = عميل غير
+    # متصفح يحمل الكوكي يدوياً (curl/سكربت) فيُسمح صراحة. Bearer معفى:
+    # لا يُرفق تلقائياً من موقع آخر.
+    if via_cookie and request.method not in {"OPTIONS"}:
+        source = request.headers.get("origin") or request.headers.get("referer") or ""
+        if source:
+            source_host = (urlparse(source).netloc or "").lower()
+            if not source_host or source_host != request.headers.get("host", "").lower():
+                return Response("طلب تغيير من مصدر مختلف مرفوض (CSRF).", status_code=403)
     return await call_next(request)
 
 # ------------------------------------------------------------------ API
@@ -1170,6 +1309,8 @@ async def api_upload(file: UploadFile = File(...)):
                 raise HTTPException(413, f"حجم الملف أكبر من الحد المسموح ({MAX_UPLOAD_BYTES // 1024**3} GB)")
         except ValueError:
             pass
+    _check_incoming_quota()
+    used_before = _incoming_used()
     written = 0
     try:
         with open(dest, "wb") as f:
@@ -1178,6 +1319,8 @@ async def api_upload(file: UploadFile = File(...)):
                 if not chunk:
                     break
                 written += len(chunk)
+                if used_before + written > INCOMING_MAX_BYTES:
+                    raise HTTPException(507, "مجلد incoming ممتلئ (بلغ حصته)")
                 if written > MAX_UPLOAD_BYTES:
                     raise HTTPException(413, f"حجم الملف أكبر من الحد المسموح ({MAX_UPLOAD_BYTES // 1024**3} GB)")
                 f.write(chunk)
@@ -1247,30 +1390,110 @@ async def _read_capped(file, max_bytes, err="الملف كبير جداً"):
     return bytes(buf)
 
 
-def _safe_public_url(url: str):
-    """يرفض العناوين الداخلية/الحلقة المحلية (SSRF) — لا نوقف الأخطاء الأخرى."""
-    import ipaddress, socket
-    from urllib.parse import urlparse
-    host = (urlparse(url).hostname or "").strip()
-    if not host:
-        raise HTTPException(400, "رابط غير صالح")
+def _resolve_public_ips(host: str):
+    """يحلّ المضيف مرة واحدة ويرفض إن لم تكن كل إجابة عنواناً عاماً."""
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except Exception:
-        # إغلاق عند الشك: المرور الصامت كان يترك الاتصال يعيد الحلّ وحده
-        # (rebinding بمهلة صفر بين فحصنا واتصاله).
+        # إغلاق عند الشك: المرور الصامت كان يترك الاتصال يعيد الحلّ وحده.
         raise HTTPException(400, "تعذّر حلّ اسم المضيف — رابط غير صالح")
     if not infos:
         raise HTTPException(400, "تعذّر حلّ اسم المضيف — رابط غير صالح")
+    ips = []
     for info in infos:
         try:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             raise HTTPException(400, "عنوان شبكة داخلية غير مسموح (SSRF) — استخدم رابطاً عاماً")
-        # is_global شرط واحد يغطي الخاص/الحلقة/CGNAT ‏(100.64/10) والمحجوز:
-        # تعداد is_private... كان يترك CGNAT يمر (is_private=False عنده).
+        # is_global شرط واحد يغطي الخاص/الحلقة/CGNAT (100.64/10) والمحجوز.
         if not ip.is_global:
             raise HTTPException(400, "عنوان شبكة داخلية غير مسموح (SSRF) — استخدم رابطاً عاماً")
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    return ips
+
+
+def _safe_public_url(url: str):
+    """يرفض العناوين الداخلية/الحلقة المحلية (SSRF) — لا نوقف الأخطاء الأخرى."""
+    host = (urlparse(url).hostname or "").strip()
+    if not host:
+        raise HTTPException(400, "رابط غير صالح")
+    _resolve_public_ips(host)
+
+
+def _pinned_connect(url: str, timeout: float = 300):
+    """يتصل بالـIP المفحوص نفسه — لا حلّ DNS ثانٍ عند الاتصال (TOCTOU).
+
+    كان الفحص يحلّ ثم urlopen يعيد الحلّ، فـrebinding بمهلة صفر يبدّل
+    الإجابة بينهما. هنا: حلّ واحد، تحقق is_global، اتصال بالـIP حرفياً،
+    وTLS بـserver_hostname الأصلي فيبقى SNI والتحقق من الشهادة باسم
+    المضيف لا بالـIP. يعيد (socket, Host header, target).
+    """
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip()
+    if scheme not in ("http", "https") or not host:
+        raise HTTPException(400, "رابط غير صالح")
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        raise HTTPException(400, "رابط غير صالح")
+    ips = _resolve_public_ips(host)
+    last_err = None
+    for ip in ips:
+        try:
+            sock = socket.create_connection((ip, port), timeout=timeout)
+        except OSError as exc:
+            last_err = exc
+            continue
+        if scheme == "https":
+            try:
+                sock = ssl.create_default_context().wrap_socket(
+                    sock, server_hostname=host)
+            except Exception:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                raise
+        host_header = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        if parsed.port:
+            host_header = f"{host_header}:{port}"
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        return sock, host_header, target
+    raise HTTPException(400, f"تعذّر الاتصال بالمضيف ({str(last_err)[:80]})")
+
+
+def _pinned_open(url: str, timeout: float = 300):
+    """GET عبر اتصال مثبّت الـIP؛ يعيد HTTPResponse (يرفض أي إعادة توجيه)."""
+    sock, host_header, target = _pinned_connect(url, timeout=timeout)
+    parsed = urlparse(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80,
+                                      timeout=timeout)
+    conn.sock = sock
+    try:
+        conn.putrequest("GET", target, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host_header)
+        conn.putheader("User-Agent", "Mozilla/5.0")
+        conn.putheader("Accept-Encoding", "identity")
+        conn.putheader("Connection", "close")
+        conn.endheaders()
+        resp = conn.getresponse()
+    except Exception:
+        conn.close()
+        raise
+    if 300 <= resp.status < 400:
+        # إعادة التوجيه قد تقفز لداخلي؛ الفحص كان للخطوة الأولى فقط.
+        resp.close(); conn.close()
+        raise RuntimeError(f"إعادة توجيه مرفوضة ({resp.status})")
+    if resp.status >= 400:
+        status = resp.status
+        resp.close(); conn.close()
+        raise RuntimeError(f"HTTP {status}")
+    resp._pinned_conn = conn
+    return resp
 
 
 def _download_to_local(src, caption_in=""):
@@ -1362,22 +1585,16 @@ def _download_to_local(src, caption_in=""):
             raise HTTPException(400, "الرسالة ما فيها فيديو")
     else:
         urls = [src]
+    _check_incoming_quota()
     dest = INCOMING / f"{uuid.uuid4().hex[:8]}_dl.mp4"
-    from urllib.request import build_opener, HTTPRedirectHandler, Request as RQ
-    # 🛡️ v1.49: نمنع إعادة التوجيه — _safe_public_url يفحص الخطوة الأولى فقط،
-    # فكان 302 إلى 127.0.0.1/169.254.169.254 يلتفّ على الحماية. نرفض أي 3xx.
-    class _NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):
-            return None
-    _opener = build_opener(_NoRedirect)
     err = None
     max_bytes = MAX_UPLOAD_BYTES
+    used_before = _incoming_used()
     for url in urls:                       # نجرّب كل الروابط (بعضها يعطي 500)
         try:
-            _safe_public_url(url)          # 🛡️ منع SSRF قبل الاتّصال
+            # 🛡️ اتصال مثبّت بالـIP المفحوص (لا إعادة حلّ) ورفض أي 3xx.
             total = 0
-            with _opener.open(RQ(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=300) as r, \
-                    open(dest, "wb") as f:
+            with _pinned_open(url, timeout=300) as r, open(dest, "wb") as f:
                 while True:
                     c = r.read(1 << 16)
                     if not c:
@@ -1385,6 +1602,8 @@ def _download_to_local(src, caption_in=""):
                     total += len(c)
                     if total > max_bytes:
                         raise RuntimeError(f"التنزيل تجاوز الحد {max_bytes // (1024**2)} ميغا")
+                    if used_before + total > INCOMING_MAX_BYTES:
+                        raise RuntimeError("مجلد incoming بلغ حصته أثناء التنزيل")
                     f.write(c)
             if dest.exists() and dest.stat().st_size > 50000:
                 break
