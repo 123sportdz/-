@@ -43,3 +43,8 @@ backups/
 rights_evidence/
 logs/
 constraints.txt
+
+# local env / secrets
+.env
+.env.*
+!.env.example
