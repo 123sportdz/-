@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()  # RLock: record_strike يمسكه عبر الفحص+الإضافة وappend يعيد أخذه
 
 STRIKE_WINDOW_DAYS = 90          # إنذار حقوق النشر ينتهي بعد 90 يوماً على YouTube
 STRIKE_DEDUPE_HOURS = 24         # ضغطة مكررة/إعادة محاولة لا تُحسب إنذاراً ثانياً
@@ -463,9 +463,12 @@ def append(kind: str, *, job_id: str = "", video_id: str = "", privacy: str = ""
     return entry
 
 
-def read(path: Optional[str] = None, limit: int = 500,
+def read(path: Optional[str] = None, limit: Optional[int] = 500,
          job_id: Optional[str] = None, video_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    """يقرأ الأحدث أولاً. سطر مشوّه يُتجاهل ولا يُسقط السجل."""
+    """يقرأ الأحدث أولاً. سطر مشوّه يُتجاهل ولا يُسقط السجل.
+    limit=None يقرأ السجل كاملاً — حساب الإنذارات يجب ألا يعتمد على نافذة
+    أسطر: إنذارات نشطة مدفونة خلف آلاف المطالبات الأحدث كانت تختفي فيفتح
+    قفل النشر خطأً (والملف يُقرأ كاملاً في الذاكرة أصلاً، فلا توفير)."""
     target = Path(path) if path else default_path()
     try:
         lines = target.read_text(encoding="utf-8").splitlines()
@@ -487,7 +490,7 @@ def read(path: Optional[str] = None, limit: int = 500,
         if video_id and entry.get("video_id") != video_id:
             continue
         out.append(entry)
-        if len(out) >= max(1, int(limit)):
+        if limit is not None and len(out) >= max(1, int(limit)):
             break
     return out
 
@@ -496,7 +499,7 @@ def active_strikes(entries: Optional[List[Dict[str, Any]]] = None, now: Optional
                    path: Optional[str] = None) -> List[Dict[str, Any]]:
     """الإنذارات داخل نافذة 90 يوماً، الأحدث أولاً."""
     now = now or _now()
-    entries = entries if entries is not None else read(path=path, limit=5000)
+    entries = entries if entries is not None else read(path=path, limit=None)
     floor = now - timedelta(days=STRIKE_WINDOW_DAYS)
     out = []
     for entry in entries:
@@ -513,18 +516,31 @@ def restriction(entries: Optional[List[Dict[str, Any]]] = None, now: Optional[da
                 path: Optional[str] = None) -> Dict[str, Any]:
     """قفل النشر المحسوب من سياسة YouTube: 7 أيام، 14 يوماً، ثم إغلاق."""
     now = now or _now()
-    strikes = active_strikes(entries, now=now, path=path)
+    all_entries = entries if entries is not None else read(path=path, limit=None)
+    strikes = active_strikes(all_entries, now=now)
     count = len(strikes)
     if count >= 3:
         return {"level": "terminated", "strikes": count, "blocked_until": None,
                 "reason": "ثلاثة إنذارات نشطة — القناة معرّضة للإغلاق، لا رفع."}
+    # القفل يُحسب من لحظة كل إنذار وعدد النشطين وقتها، لا من العدد الحالي:
+    # إنذار ثانٍ يفرض 14 يوماً من تاريخه حتى لو خرج الأول من نافذة 90 يوماً
+    # أثناء القفل (إعادة الحساب بالعدد الحالي كانت تفتح قبل الموعد بأيام).
+    times = sorted(
+        ts for ts in (_parse_ts(e.get("ts")) for e in all_entries
+                      if e.get("kind") == "strike")
+        if ts is not None and ts <= now)
+    until = None
+    for i, ts in enumerate(times):
+        active_then = sum(1 for t in times[:i + 1]
+                          if ts - timedelta(days=STRIKE_WINDOW_DAYS) <= t <= ts)
+        days = STRIKE_RULES[min(active_then, 2)][0]
+        candidate = ts + timedelta(days=days)
+        if until is None or candidate > until:
+            until = candidate
+    if until is not None and until > now:
+        return {"level": "upload", "strikes": count, "blocked_until": _iso(until),
+                "reason": f"{count} إنذار نشط — الرفع ممنوع حتى {_iso(until)}."}
     if count:
-        days, level = STRIKE_RULES[count]
-        latest = _parse_ts(strikes[0].get("ts")) or now
-        until = latest + timedelta(days=days)
-        if until > now:
-            return {"level": level, "strikes": count, "blocked_until": _iso(until),
-                    "reason": f"{count} إنذار نشط — الرفع ممنوع حتى {_iso(until)}."}
         return {"level": "none", "strikes": count, "blocked_until": None,
                 "reason": "انذار منتهي الأثر."}
     return {"level": "none", "strikes": 0, "blocked_until": None, "reason": ""}
@@ -590,15 +606,18 @@ def record_strike(job_id: str, video_id: str, reason: str = "", note: str = "",
     """
     now = _now()
     reason_text = reason or "إنذار حقوق نشر"
-    existing = read(path=path, limit=5000)
-    if not _duplicate_strike(existing, job_id, video_id, reason_text, now):
-        append("strike", job_id=job_id, video_id=video_id, reason=reason_text,
-               note=note, path=path, ts=now)
-    return restriction(path=path)
+    # الفحص والإضافة تحت قفل واحد: بدونه ضغطات متزامنة تقرأ كلها «لا تكرار»
+    # فتصنع من الإنذار الواحد ثلاثة (terminated بدل منع 7 أيام).
+    with _LOCK:
+        existing = read(path=path, limit=None)
+        if not _duplicate_strike(existing, job_id, video_id, reason_text, now):
+            append("strike", job_id=job_id, video_id=video_id, reason=reason_text,
+                   note=note, path=path, ts=now)
+        return restriction(path=path)
 
 
 def summary(path: Optional[str] = None) -> Dict[str, Any]:
-    entries = read(path=path, limit=5000)
+    entries = read(path=path, limit=None)
     counts: Dict[str, int] = {}
     for entry in entries:
         kind = str(entry.get("kind") or "unknown")

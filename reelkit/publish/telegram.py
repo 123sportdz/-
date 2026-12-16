@@ -19,6 +19,24 @@ from urllib.parse import unquote
 
 API = "https://api.telegram.org"
 
+_DEFAULT_DOWNLOAD_CAP = 4 * 1024 ** 3
+
+
+def _download_cap(max_bytes=None):
+    """سقف تنزيل الفيديو: صريح > REEL_MAX_UPLOAD_BYTES (نفس سقف اللوحة) > 4GiB.
+    قيمة بيئة فاسدة/غير موجبة ترجع للافتراضي بدل كسر التنزيل أو فتحه بلا سقف."""
+    if max_bytes is not None:
+        try:
+            cap = int(max_bytes)
+        except (TypeError, ValueError):
+            cap = 0
+        return cap if cap > 0 else _DEFAULT_DOWNLOAD_CAP
+    try:
+        cap = int(os.environ.get("REEL_MAX_UPLOAD_BYTES") or _DEFAULT_DOWNLOAD_CAP)
+    except (TypeError, ValueError):
+        return _DEFAULT_DOWNLOAD_CAP
+    return cap if cap > 0 else _DEFAULT_DOWNLOAD_CAP
+
 
 def _get(url, timeout=30, retries=3):
     """GET مع إعادة محاولة (شبكات المشغّلين/الكاش الوسيط تتذبذب).
@@ -435,28 +453,48 @@ class ChannelFeed:
             f"الحل: افتح {self.channel} في تطبيق تيليجرام → نزّل الفيديو يدوياً → "
             f"اسحبه على صندوق «مقطع جديد» في اللوحة.")
 
-    def download(self, url, dest, progress=None):
+    def download(self, url, dest, progress=None, max_bytes=None):
         """Stream a t.me video URL to dest. يقبل رابطاً أو قائمة روابط (يجرّبها بالترتيب).
         ينزّل إلى ‎.part ثم ينقل ذرّياً (ملف جزئي كان يبقى في dest بعد الفشل)،
         ويتحقق من Content-Length: عتبة «>20000 بايت» القديمة كانت ترفض مقطعاً
-        صغيراً سليماً وتقبل ملفاً مقطوعاً كبيراً."""
+        صغيراً سليماً وتقبل ملفاً مقطوعاً كبيراً.
+
+        مخططات http/https فقط (كان file:// ينسخ ملفاً محلياً إلى dest)،
+        وسقف حجم صارم مثل تنزيل اللوحة (كان التدفق بلا سقف فيملأ القرص):
+        الافتراضي REEL_MAX_UPLOAD_BYTES أو 4GiB، ويُرفض المعلَن قبل قراءة
+        الجسم ويُجهض المتدفق عند تجاوز السقف مع حذف .part."""
+        cap = _download_cap(max_bytes)
         urls = url if isinstance(url, (list, tuple)) else [url]
         last = None
         for u in urls:
             part = dest + ".part"
             try:
+                parsed = urllib.parse.urlparse(str(u or ""))
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    raise RuntimeError(f"رابط تنزيل غير مسموح (http/https فقط): {parsed.scheme or 'بلا مخطط'}")
                 req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
-                    total = int(r.headers.get("Content-Length") or 0)
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    try:
+                        total = int(r.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
+                    if total > cap:
+                        raise RuntimeError(
+                            f"التنزيل تجاوز الحد المسموح ({total} > {cap} بايت)")
                     done = 0
-                    while True:
-                        chunk = r.read(1 << 16)
-                        if not chunk:
-                            break
-                        f.write(chunk); done += len(chunk)
-                        if progress and total:
-                            progress(done / total)
-                if total and done < total:
+                    with open(part, "wb") as f:
+                        while True:
+                            chunk = r.read(1 << 16)
+                            if not chunk:
+                                break
+                            done += len(chunk)
+                            if done > cap:
+                                raise RuntimeError(
+                                    f"التنزيل تجاوز الحد المسموح ({cap} بايت)")
+                            f.write(chunk)
+                            if progress and total:
+                                progress(done / total)
+                if total and done != total:
                     raise RuntimeError(f"تنزيل ناقص: {done}/{total} بايت")
                 if not total and done <= 20000:
                     raise RuntimeError(f"الملف المنزّل صغير ({done} بايت) بلا Content-Length")

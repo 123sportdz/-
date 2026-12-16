@@ -33,6 +33,11 @@ EVENT_TYPES = {
 }
 MAX_VALUE_CHARS = 200
 MAX_EVENTS = 5000
+# مفاتيح لا تُحفظ قيمها أبداً (القص وحده كان يحفظ سراً قصيراً كاملاً)
+SECRET_HINTS = ("token", "secret", "password", "key", "apikey", "credential",
+                "auth", "cookie", "session", "hash")
+# بيانات الحدث الأساسية لا تكتبها الحقول الإضافية فوقها
+RESERVED_FIELDS = {"ts", "event", "job_id"}
 
 
 def default_path(root: Optional[str] = None) -> Path:
@@ -40,13 +45,16 @@ def default_path(root: Optional[str] = None) -> Path:
     return base / "audit_log.jsonl"
 
 
-def _clean(value: Any, limit: int = MAX_VALUE_CHARS) -> Any:
+def _clean(value: Any, limit: int = MAX_VALUE_CHARS, key: str = "") -> Any:
+    if key and any(s in key.lower() for s in SECRET_HINTS) and value not in (None, ""):
+        return "•••"
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, (list, tuple)):
         return [_clean(item) for item in list(value)[:20]]
     if isinstance(value, dict):
-        return {str(key)[:60]: _clean(item) for key, item in list(value.items())[:20]}
+        return {str(k)[:60]: _clean(item, key=str(k))
+                for k, item in list(value.items())[:20]}
     text = str(value)
     if len(text) > limit:
         return text[:limit] + "…"
@@ -64,9 +72,9 @@ def append_event(event_type: str, job_id: str = "", path: Optional[str] = None,
         "job_id": _clean(job_id, 80),
     }
     for key, value in fields.items():
-        if value is None:
+        if value is None or key in RESERVED_FIELDS:
             continue
-        entry[key] = _clean(value)
+        entry[key] = _clean(value, key=key)
     target = Path(path) if path else default_path()
     line = json.dumps(entry, ensure_ascii=False)
     try:
