@@ -136,13 +136,16 @@ def refresh_cfg():
 
 CFG = load_cfg()
 SECRET_KEYS = ("token", "secret", "password", "key", "apikey", "credential", "auth",
-               "cookie", "session", "hash")
+               "cookie", "session", "hash", "proxy", "phone")
 
 def masked(cfg):
+    # بلا كشف أي حرف: البادئة كانت تسرّب بداية كل سر، وtg_proxy قد يحمل
+    # user:password@ كاملاً لأنه بلا كلمة سرّية في اسمه. الحفظ يتجاهل
+    # القيم الحاملة • فلا يُكتب القناع فوق السر الحقيقي.
     o = dict(cfg)
     for k in o:
         if any(s in k.lower() for s in SECRET_KEYS) and o[k]:
-            v = str(o[k]); o[k] = v[:6] + "•" * 6
+            o[k] = "•" * 6
     return o
 
 # ------------------------------------------------------------------ jobs
@@ -1254,14 +1257,19 @@ def _safe_public_url(url: str):
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception:
-        return                              # فشل الحلّ: نترك urlopen يعطي خطأه الواضح
+        # إغلاق عند الشك: المرور الصامت كان يترك الاتصال يعيد الحلّ وحده
+        # (rebinding بمهلة صفر بين فحصنا واتصاله).
+        raise HTTPException(400, "تعذّر حلّ اسم المضيف — رابط غير صالح")
+    if not infos:
+        raise HTTPException(400, "تعذّر حلّ اسم المضيف — رابط غير صالح")
     for info in infos:
         try:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
-            continue
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_unspecified or ip.is_multicast):
+            raise HTTPException(400, "عنوان شبكة داخلية غير مسموح (SSRF) — استخدم رابطاً عاماً")
+        # is_global شرط واحد يغطي الخاص/الحلقة/CGNAT ‏(100.64/10) والمحجوز:
+        # تعداد is_private... كان يترك CGNAT يمر (is_private=False عنده).
+        if not ip.is_global:
             raise HTTPException(400, "عنوان شبكة داخلية غير مسموح (SSRF) — استخدم رابطاً عاماً")
 
 
