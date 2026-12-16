@@ -207,11 +207,14 @@ def evaluate_rights_assets(assets, target, *, evidence_root=None, now=None):
             errors.append(f"سجل الأصل رقم {index + 1} غير صالح")
             continue
         asset_id = raw.get("asset_id")
+        id_reasons = []
         if not isinstance(asset_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", asset_id):
             asset_id = f"asset-{index + 1}"
             errors.append(f"معرّف الأصل رقم {index + 1} غير صالح")
+            id_reasons.append("asset_id_invalid")
         if asset_id in seen_ids:
             errors.append(f"معرّف الأصل {asset_id} مكرر")
+            id_reasons.append("asset_id_duplicate")
         seen_ids.add(asset_id)
         source = raw.get("source_reference")
         media_type = raw.get("media_type")
@@ -221,7 +224,9 @@ def evaluate_rights_assets(assets, target, *, evidence_root=None, now=None):
         review_status = raw.get("review_status", "pending_review")
         reviewer = raw.get("reviewed_by", "")
         evidence_reference = raw.get("evidence_reference")
-        reasons = []
+        # خطأ المعرّف سبب رفض للأصل نفسه، لا ملاحظة جانبية: بدونه كان سجل
+        # مكرر المعرّفات يبقى allowed فيمر النشر العام رغم خطئه المعلن.
+        reasons = list(id_reasons)
         if not isinstance(source, str) or not source.strip() or len(source) > 4000:
             reasons.append("source_missing")
         if not isinstance(media_type, str) or media_type not in ASSET_MEDIA_TYPES:

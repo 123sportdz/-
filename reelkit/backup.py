@@ -22,15 +22,27 @@ SECRET_HINTS = ("token", "secret", "password", "key", "apikey", "credential",
                 "auth", "cookie", "session", "hash")
 
 
-def default_redact(data: Dict[str, Any]) -> Dict[str, Any]:
-    """يخفي قيم المفاتيح الحساسة: value[:6] + ••• — يرجع نسخة جديدة."""
-    out: Dict[str, Any] = {}
-    for k, v in data.items():
-        if isinstance(v, str) and v and any(s in str(k).lower() for s in SECRET_HINTS):
-            out[k] = v[:6] + "•••"
-        else:
-            out[k] = v
-    return out
+def _is_secret_key(key: Any) -> bool:
+    return any(s in str(key).lower() for s in SECRET_HINTS)
+
+
+def default_redact(data: Any) -> Any:
+    """يخفي قيم المفاتيح الحساسة بعمق: value[:6] + ••• — يرجع نسخة جديدة.
+
+    التكراري ضروري: سر متداخل (``youtube.refresh_token``) أو داخل قائمة
+    كان يمر كاملاً حين كان الفحص للمستوى الأعلى فقط. قيمة حساسة غير نصية
+    (رقم/قاموس/قائمة) تُستبدل كاملة بـ•••."""
+    if isinstance(data, dict):
+        out: Dict[str, Any] = {}
+        for k, v in data.items():
+            if _is_secret_key(k) and v not in (None, ""):
+                out[k] = (v[:6] + "•••") if isinstance(v, str) else "•••"
+            else:
+                out[k] = default_redact(v)
+        return out
+    if isinstance(data, list):
+        return [default_redact(item) for item in data]
+    return data
 
 
 # عدّاد النسخ داخل الثانية نفسها يُكتب `_0001` (شرطة سفلية + أصفار) كي لا يلتبس
@@ -109,8 +121,10 @@ def backup_file(path: str | Path, backup_dir: str | Path | None = None,
         else:
             try:
                 data = json.loads(src.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    data = default_redact(data) if redact is None else redact(data)
+                if redact is None:
+                    data = default_redact(data)   # قاموس أو قائمة عليا سواء
+                elif isinstance(data, dict):
+                    data = redact(data)
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                                encoding="utf-8")
                 os.replace(tmp, dest)
@@ -126,13 +140,17 @@ def backup_file(path: str | Path, backup_dir: str | Path | None = None,
 # ----------------------------------------------------- نسخ أدلة الحقوق (مجلد)
 # الأدلة ملفات ثنائية (عقود، لقطات، PDF) — لا تُقرأ ولا تُخفى أسرارها. ننسخها
 # كما هي إلى لقطة بطابع زمني مع بيان SHA-256، ونتخطى أي ملف يبدو سرّاً.
-EVIDENCE_DENY = (".env", "client_secret", "token.json", "oauth_pending",
-                 ".pem", ".key", "id_rsa", "credentials")
+EVIDENCE_DENY = (".env", "client_secret", "token", "oauth", "password",
+                 "secret", "api_key", "apikey", "credential", "cookie",
+                 "session", ".pem", ".key", "id_rsa")
 
 
-def _looks_secret(name: str) -> bool:
-    low = name.lower()
-    return any(part in low for part in EVIDENCE_DENY)
+def _looks_secret(rel: str | Path) -> bool:
+    """يفحص كل أجزاء المسار النسبي، لا اسم الملف فقط: ``credentials/data.json``
+    و``refresh_token.txt`` كانا يمران حين كان الفحص للاسم بقائمة ضيقة.
+    التخطي الخاطئ آمن (يُذكر في skipped)؛ النسخ الخاطئ ليس كذلك."""
+    parts = Path(rel).parts if isinstance(rel, Path) else str(rel).replace("\\", "/").split("/")
+    return any(part in segment.lower() for segment in parts for part in EVIDENCE_DENY)
 
 
 def _evidence_manifest(root: Path) -> tuple[dict, list, int]:
@@ -145,7 +163,7 @@ def _evidence_manifest(root: Path) -> tuple[dict, list, int]:
         if path.is_symlink() or not path.is_file():
             skipped.append(str(rel))
             continue
-        if _looks_secret(path.name):
+        if _looks_secret(rel):
             skipped.append(str(rel))
             continue
         try:
